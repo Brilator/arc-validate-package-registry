@@ -4,11 +4,10 @@ Name: ceplas-04-connectedData
 Summary: Validates whether data and metadata in the ARC are properly connected
 Description: |
     ## Critical quality criteria
-    - Every annotation table contains an Input
-    - Every annotation table contains an Output
-    - Every annotation table contains a Protocol reference
+    - Every annotation table contains an Input, and no Input cell is empty
+    - Every annotation table contains an Output, and no Output cell is empty
+    - Every annotation table contains a Protocol reference in every row
     - ARC annotation tables are connected
-    - Annotation table Input and Output cells are not empty
     - ARC annotation tables do not form a cycle (input -> output graph across all studies, assays and runs is a DAG)
 MajorVersion: 1
 MinorVersion: 0
@@ -31,7 +30,7 @@ ReleaseNotes: |
     - Remove obsolete protocol function now available via ARCtrl
     - Add logic to test-report ARC load failure as critical
     - Run tables are now included in the Input / Output / Protocol checks
-    - Add critical check that no Input or Output cell in any annotation table is empty
+    - Input, Output and Protocol checks now require non-empty cells (not only the existence of the column); empty cells no longer connect tables
     - Add critical check that the input -> output graph across all annotation tables (studies, assays, runs) contains no cycle
 ---
 *)"""
@@ -84,6 +83,8 @@ let tableNodes =
                 yield! t.InputNames |> List.map trimDataFileName
                 yield! t.OutputNames |> List.map trimDataFileName
                 ]
+            // empty cells must not connect tables
+            |> Set.remove ""
         )
 
     let assayTables = 
@@ -106,7 +107,7 @@ let tableNodes =
 // Since the same node name can be Output in one table and Input in another,
 // processes are chained across all studies, assays and runs.
 // Empty cells would all collapse into one node "" and create spurious chains / cycles,
-// so rows with an empty Input or Output are left out of the graph and reported separately.
+// so rows with an empty Input or Output are left out of the graph.
 
 type ProcessEdge = { From: string; To: string; Table: string; Location: string }
 
@@ -136,8 +137,9 @@ let allProcessEdges =
     ]
     |> Seq.toList
 
-let emptyIOEdges, processEdges =
-    allProcessEdges |> List.partition (fun e -> e.From = "" || e.To = "")
+// Rows with empty Input / Output cells are reported by the per-table Input / Output tests
+let processEdges =
+    allProcessEdges |> List.filter (fun e -> e.From <> "" && e.To <> "")
 
 /// Returns one cycle (as the list of edges forming it) per detected back edge, if any (DFS with colouring)
 let findCycles (edges: ProcessEdge list) : ProcessEdge list list =
@@ -205,6 +207,28 @@ let allTables =
     ]
     |> Seq.toList
 
+let cellText (cell: CompositeCell) = cell.ToString().Trim()
+
+/// 1-based row numbers of empty cells
+let emptyCellRows (cells: seq<CompositeCell>) =
+    cells
+    |> Seq.indexed
+    |> Seq.filter (fun (_, c) -> cellText c = "")
+    |> Seq.map (fun (i, _) -> i + 1)
+    |> Seq.toList
+
+/// 1-based row numbers where neither a Protocol REF nor a Protocol Uri value is given
+let rowsWithoutProtocol (t: ArcTable) =
+    let columns =
+        [ t.TryGetProtocolNameColumn(); t.TryGetProtocolUriColumn() ]
+        |> List.choose id
+    [ 0 .. t.RowCount - 1 ]
+    |> List.filter (fun i ->
+        columns |> List.forall (fun c -> cellText c.Cells.[i] = ""))
+    |> List.map (fun i -> i + 1)
+
+let rowsText (rows: int list) = rows |> List.map string |> String.concat ", "
+
 // Values:
 
 let criticalCases =     
@@ -215,27 +239,38 @@ let criticalCases =
     for t, collectionID in allTables do
         let tableName = $"'{t.Name}' in {collectionID}"
 
-        // TestCase Critical: Every annotation table contains an Input
-        
+        // TestCase Critical: Every annotation table contains an Input, and no Input cell is empty
+
         testCase $"Table {tableName} contains `Input`" <| fun _ ->
-                
-            Expect.isGreaterThanOrEqual t.InputNames.Length 1
-                $"Table {tableName} contains no Input"
 
-        // TestCase Critical: Every annotation table contains an Output
-        
+            match t.TryGetInputColumn() with
+            | None -> failtest $"Table {tableName} contains no Input"
+            | Some col ->
+                let empty = emptyCellRows col.Cells
+                Expect.isEmpty empty
+                    $"Table {tableName} contains empty Input cell(s) in row(s): {rowsText empty}"
+
+        // TestCase Critical: Every annotation table contains an Output, and no Output cell is empty
+
         testCase $"Table {tableName} contains `Output`" <| fun _ ->
-                
-                Expect.isGreaterThanOrEqual t.OutputNames.Length 1
-                    $"Table {tableName} contains no Output"
 
-        // TestCase Critical: Every annotation table contains a Protocol reference
+            match t.TryGetOutputColumn() with
+            | None -> failtest $"Table {tableName} contains no Output"
+            | Some col ->
+                let empty = emptyCellRows col.Cells
+                Expect.isEmpty empty
+                    $"Table {tableName} contains empty Output cell(s) in row(s): {rowsText empty}"
+
+        // TestCase Critical: Every annotation table contains a Protocol reference, given in every row
 
         testCase $"Table {tableName} contains `Protocol`" <| fun _ ->
             Expect.isTrue
                 (t.TryGetProtocolUriColumn().IsSome || t.TryGetProtocolNameColumn().IsSome)
                 $"Table {tableName} contains no 'Protocol Uri' nor 'Protocol REF' column"
-    
+            let missing = rowsWithoutProtocol t
+            Expect.isEmpty missing
+                $"Table {tableName} contains empty 'Protocol Uri' / 'Protocol REF' in row(s): {rowsText missing}"
+
     /////////////////////////////////////////////////////////////////
 
     // TestCase Critical: ARC annotation tables are connected
@@ -254,13 +289,6 @@ let criticalCases =
             
             Expect.isTrue tableConnection
                 $"Annotation table {name} is not connected to any other annotation table"
-
-    // TestCase Critical: Annotation table Input and Output cells are not empty (an empty output feeding an empty input would be a non-DAG)
-    testCase "ARC annotation tables contain no empty Input or Output cells" <| fun _ ->
-
-        Expect.isEmpty emptyIOEdges
-            ("Annotation tables contain rows with empty Input or Output cell: "
-             + (emptyIOEdges |> List.map (fun e -> e.Location) |> String.concat "; "))
 
     // TestCase Critical: ARC annotation tables do not form a cycle (input -> output graph is a DAG)
     testCase "ARC annotation tables form a directed acyclic graph" <| fun _ ->
